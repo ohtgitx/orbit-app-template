@@ -1,0 +1,182 @@
+# Orbit Studio build iş akışı.
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      config_url: {required: true}
+      platform:   {required: true}   # android | ios
+      build_id:   {required: true}
+      callback_url: {required: true}
+jobs:
+  build:
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-latest' || 'ubuntu-latest' }}
+    env:
+      CONFIG_URL: ${{ inputs.config_url }}
+      PLATFORM: ${{ inputs.platform }}
+      BUILD_ID: ${{ inputs.build_id }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: {channel: stable}
+      - uses: actions/setup-java@v4
+        if: inputs.platform == 'android'
+        with: {distribution: temurin, java-version: '17'}
+      - name: Platform klasörleri (yoksa üret)
+        run: |
+          [ -d android ] || flutter create --platforms=android,ios --org app.wv --project-name webview_app .
+      - name: Ayarları çek ve build_id yaz
+        run: |
+          echo "::add-mask::$CALLBACK_SECRET"
+          curl -fsSL "$CONFIG_URL" -o assets/app_config.json
+          jq --arg b "$BUILD_ID" '. + {build_id: ($b | tonumber? // 0)}' assets/app_config.json > assets/app_config.tmp
+          mv assets/app_config.tmp assets/app_config.json
+      - name: Ad, paket adı ve ikonu uygula
+        run: |
+          NAME=$(jq -r .name assets/app_config.json)
+          PKG=$(jq -r .package_id assets/app_config.json)
+          ICON=$(jq -r '.icon // empty' assets/app_config.json)
+          N=$(printf '%s' "$NAME" | sed 's/[&/\\]/\\&/g')
+          sed -i.bak "s/android:label=\"[^\"]*\"/android:label=\"$N\"/" android/app/src/main/AndroidManifest.xml
+          sed -i -E "s/applicationId[ =]+\"[^\"]*\"/applicationId = \"$PKG\"/" android/app/build.gradle* || true
+          sed -i -E "s/namespace[ =]+\"[^\"]*\"/namespace = \"$PKG\"/" android/app/build.gradle* || true
+          if [ "$PLATFORM" = "ios" ]; then
+            sed -i.bak -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $PKG;/" ios/Runner.xcodeproj/project.pbxproj
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $NAME" ios/Runner/Info.plist
+            /usr/libexec/PlistBuddy -c "Set :CFBundleName $NAME" ios/Runner/Info.plist
+          fi
+          if [ -n "$ICON" ]; then
+            curl -fsSL "$ICON" -o assets/icon.png
+            printf 'flutter_launcher_icons:\n  android: true\n  ios: true\n  image_path: assets/icon.png\n  remove_alpha_ios: true\n' > flutter_launcher_icons.yaml
+            flutter pub get && dart run flutter_launcher_icons
+          fi
+      - name: Android manifest (izinler, AdMob, deep link, minSdk)
+        if: inputs.platform == 'android'
+        run: |
+          python3 - <<'PY'
+          import json, re, glob
+          from urllib.parse import urlparse
+          cfg = json.load(open('assets/app_config.json'))
+          perms = cfg.get('permissions') or {}
+          admob = cfg.get('admob') or {}
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+
+          want = ['android.permission.INTERNET', 'android.permission.ACCESS_NETWORK_STATE']
+          if perms.get('camera'): want.append('android.permission.CAMERA')
+          if perms.get('microphone'):
+              want += ['android.permission.RECORD_AUDIO', 'android.permission.MODIFY_AUDIO_SETTINGS']
+          if perms.get('location'):
+              want += ['android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION']
+          if cfg.get('onesignal_app_id'): want.append('android.permission.POST_NOTIFICATIONS')
+          add = ''.join('    <uses-permission android:name="%s"/>\n' % w for w in want if ('"%s"' % w) not in s)
+          s = re.sub(r'(\s*)<application\b', lambda m: '\n' + add + '    <application', s, count=1)
+
+          app_id = (admob.get('app_id') or '').strip() or 'ca-app-pub-3940256099942544~3347511713'
+          if 'com.google.android.gms.ads.APPLICATION_ID' not in s:
+              meta = '\n        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>' % app_id
+              s = re.sub(r'(<application\b[^>]*>)', lambda m: m.group(1) + meta, s, count=1)
+
+          hosts = [urlparse(cfg.get('url') or '').hostname] + list(cfg.get('deep_links') or [])
+          for host in [h for h in hosts if h]:
+            if 'android:host="%s"' % host not in s:
+              flt = ('\n            <intent-filter android:autoVerify="false">'
+                     '\n                <action android:name="android.intent.action.VIEW"/>'
+                     '\n                <category android:name="android.intent.category.DEFAULT"/>'
+                     '\n                <category android:name="android.intent.category.BROWSABLE"/>'
+                     '\n                <data android:scheme="https" android:host="%s"/>'
+                     '\n            </intent-filter>\n        ' % host)
+              s = s.replace('</activity>', flt + '</activity>', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+
+          # minSdk >= 23 (OneSignal / Google Mobile Ads)
+          for g in glob.glob('android/app/build.gradle*'):
+              t = open(g, encoding='utf-8').read()
+              def fix(m):
+                  v = m.group(2)
+                  return m.group(0) if v.isdigit() and int(v) >= 23 else 'minSdk = 23'
+              t2 = re.sub(r'minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)', fix, t)
+              open(g, 'w', encoding='utf-8').write(t2)
+          PY
+          grep -n "uses-permission\|APPLICATION_ID\|android:host" android/app/src/main/AndroidManifest.xml || true
+          grep -n "minSdk" android/app/build.gradle* || true
+      - name: iOS Info.plist (izin açıklamaları, AdMob)
+        if: inputs.platform == 'ios'
+        run: |
+          PL=ios/Runner/Info.plist
+          PB=/usr/libexec/PlistBuddy
+          setkey() { $PB -c "Set :$1 $2" "$PL" 2>/dev/null || $PB -c "Add :$1 string $2" "$PL"; }
+          [ "$(jq -r '.permissions.camera // false' assets/app_config.json)" = "true" ] && setkey NSCameraUsageDescription "Kamera erişimi uygulama içi özellikler için gereklidir."
+          [ "$(jq -r '.permissions.microphone // false' assets/app_config.json)" = "true" ] && setkey NSMicrophoneUsageDescription "Mikrofon erişimi uygulama içi özellikler için gereklidir."
+          [ "$(jq -r '.permissions.location // false' assets/app_config.json)" = "true" ] && setkey NSLocationWhenInUseUsageDescription "Konum erişimi uygulama içi özellikler için gereklidir."
+          ADMOB=$(jq -r '.admob.app_id // empty' assets/app_config.json)
+          setkey GADApplicationIdentifier "${ADMOB:-ca-app-pub-3940256099942544~1458002511}"
+          if [ -f ios/Podfile ]; then sed -i.bak -E "s/^#? ?platform :ios, .*/platform :ios, '13.0'/" ios/Podfile; fi
+          true
+      - run: flutter pub get
+      - name: Android imzalama anahtarı (panelden al / üret)
+        if: inputs.platform == 'android'
+        run: |
+          set -e
+          TOKEN=$(printf '%s' "$CONFIG_URL" | sed -E 's#/*$##; s#.*/##')
+          BASE=$(printf '%s' "$CONFIG_URL" | sed -E 's#/config/[^/]*/*$##')
+          KS_URL="$BASE/apps/$TOKEN/keystore"
+          KS="$RUNNER_TEMP/release.jks"
+          CODE=$(curl -sS -o "$RUNNER_TEMP/ks.json" -w '%{http_code}' -H "X-Callback-Secret: $CALLBACK_SECRET" -H 'Accept: application/json' "$KS_URL" || true)
+          if [ "$CODE" = "200" ]; then
+            KS_PASS=$(jq -r .password "$RUNNER_TEMP/ks.json")
+            KS_ALIAS=$(jq -r '.alias // "app"' "$RUNNER_TEMP/ks.json")
+            echo "::add-mask::$KS_PASS"
+            jq -r .keystore_b64 "$RUNNER_TEMP/ks.json" | base64 -d > "$KS"
+          elif [ "$CODE" = "404" ]; then
+            KS_ALIAS=app
+            KS_PASS=$(openssl rand -hex 12)
+            echo "::add-mask::$KS_PASS"
+            export KS_PASS
+            keytool -genkeypair -keystore "$KS" -storetype JKS -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass:env KS_PASS -keypass:env KS_PASS -dname "CN=Orbit Studio App, O=Orbit Studio, C=TR" >/dev/null 2>&1
+            jq -n --arg k "$(base64 -w0 "$KS")" --arg a "$KS_ALIAS" '{keystore_b64:$k, password:env.KS_PASS, alias:$a}' > "$RUNNER_TEMP/ks_post.json"
+            POST=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "X-Callback-Secret: $CALLBACK_SECRET" -H 'Accept: application/json' \
+              -H 'Content-Type: application/json' --data-binary "@$RUNNER_TEMP/ks_post.json" "$KS_URL" || true)
+            rm -f "$RUNNER_TEMP/ks_post.json"
+            if [ "$POST" != "200" ]; then echo "::warning::Keystore panele kaydedilemedi (HTTP $POST); sonraki build yeni anahtar üretecek."; fi
+          else
+            echo "::warning::Keystore alınamadı (HTTP $CODE); debug imzasıyla devam edilecek."
+            rm -f "$RUNNER_TEMP/ks.json"
+            exit 0
+          fi
+          rm -f "$RUNNER_TEMP/ks.json"
+          echo "KS_FILE=$KS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+      - name: Android APK
+        if: inputs.platform == 'android'
+        run: |
+          set -e
+          flutter build apk --release
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ -n "${KS_FILE:-}" ] && [ -f "$KS_FILE" ]; then
+            BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+            "$BT/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+              --out build/app/outputs/flutter-apk/app-signed.apk "$APK"
+            "$BT/apksigner" verify build/app/outputs/flutter-apk/app-signed.apk
+            mv build/app/outputs/flutter-apk/app-signed.apk "$APK"
+          fi
+      - name: iOS (imzasız)
+        if: inputs.platform == 'ios'
+        run: flutter build ios --release --no-codesign
+      - name: Panele bildir ve APK'yı yükle
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          S=failed; [ "$JOB_STATUS" = "success" ] && S=success
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ "$S" = "success" ] && [ "$PLATFORM" = "android" ] && [ -f "$APK" ]; then
+            curl -fsS -X POST "$CALLBACK_URL" -H "X-Callback-Secret: $CALLBACK_SECRET" \
+              -F "status=$S" -F "file=@$APK"
+          else
+            curl -fsS -X POST "$CALLBACK_URL" -H "X-Callback-Secret: $CALLBACK_SECRET" \
+              --form-string "status=$S"
+          fi
